@@ -14,6 +14,8 @@ a folder the person names.
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -262,6 +264,8 @@ def _install(args: argparse.Namespace) -> int:
         print(f"  {line}")
     for note in result.lookup.notes if result.lookup else []:
         print(f"  note: {note}")
+    for warning in result.warnings:
+        print(f"  warning: {warning}")
     if not result.autostart:
         print("  a Houdini reading this opens no port until the bridge is started by hand")
     return 0
@@ -290,8 +294,11 @@ def _status(args: argparse.Namespace) -> int:
         if problem:
             print(problem)
     print(f"home {home}")
+    warning = store_module.virtualized_location(home)
+    if warning is not None:
+        print(f"  warning: {warning}")
     _print_sessions(home)
-    _print_packages(install_module.resolve(override=args.packages_dir))
+    _print_packages(install_module.resolve(override=args.packages_dir), home)
     return 0
 
 
@@ -633,7 +640,7 @@ def _health(entry: dict[str, Any] | None, deadline: float) -> tuple[str, str]:
     return "ok", ("-" if busy is None else ("yes" if busy else "no"))
 
 
-def _print_packages(lookup: install_module.Lookup) -> None:
+def _print_packages(lookup: install_module.Lookup, home: Path | None = None) -> None:
     """Which folder was chosen, why, and what is in the ones considered."""
     print(f"packages folder {lookup.path}")
     print(f"  decided by {lookup.source}")
@@ -664,6 +671,9 @@ def _print_packages(lookup: install_module.Lookup) -> None:
             else:
                 how = "another version than this server, run bridge install again"
             print(f"    python copy {state.copy} ({how})")
+        if state.ours:
+            for line in _location_warnings(state, home):
+                print(f"    warning: {line}")
         if state.source_strays:
             shown = ", ".join(state.source_strays[:5])
             more = ", ..." if len(state.source_strays) > 5 else ""
@@ -680,6 +690,50 @@ def _print_packages(lookup: install_module.Lookup) -> None:
     print("houdini:")
     for found in installs:
         print(f"  {found.version or 'unknown version'} {found.hfs}")
+
+
+def _location_warnings(state: install_module.InstalledPackage, home: Path | None) -> list[str]:
+    """What would keep a Houdini started from the Start menu from this package.
+
+    The folders the file names may sit where only a packaged app sees them,
+    because that app wrote them there. A folder that is missing for this
+    process may be found in such an app's private folder, which says why. And
+    the state folder the file names may not be the one this command reads.
+    """
+    found = []
+    places = [state.copy, state.source, state.home]
+    for place in dict.fromkeys(place for place in places if place is not None):
+        warning = store_module.virtualized_location(place)
+        if warning is not None:
+            found.append(warning)
+            continue
+        if place.exists():
+            continue
+        hidden = store_module.sandboxed_copy(place)
+        if hidden is not None:
+            found.append(
+                f"{place} is missing, and a copy is in a packaged app's private folder"
+                f" ({hidden}), which only that app sees: set {store_module.HOME_ENV_VAR} to a"
+                " folder outside AppData and run bridge install again"
+            )
+    if home is not None:
+        if state.home is None:
+            found.append(
+                f"the package names no state folder, so a bridge in Houdini picks its own"
+                f" and may not use {home}: run bridge install again"
+            )
+        elif not _same_folder(state.home, home):
+            found.append(
+                f"the package sends Houdini to the state folder {state.home}, and this"
+                f" command reads {home}: run bridge install again from where the server runs"
+            )
+    return found
+
+
+def _same_folder(first: Path, second: Path) -> bool:
+    if sys.platform == "win32":
+        return os.path.normcase(str(first)) == os.path.normcase(str(second))
+    return first == second
 
 
 if __name__ == "__main__":  # pragma: no cover

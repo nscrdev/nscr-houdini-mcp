@@ -842,6 +842,7 @@ def document(
     payload: Path | None = None,
     created: list[Path] | None = None,
     copy: Path | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """The package Houdini reads, as data.
 
@@ -854,11 +855,17 @@ def document(
     The folders this install had to make, and the copy of the package it made
     when there was one, are written down, so an uninstall can take away what
     it made and nothing else.
+
+    `home`, when given, goes in as `NSCR_MCP_HOME`, so a bridge in that
+    Houdini keeps its sessions and logs in the state folder the server reads,
+    whatever its own environment would have chosen.
     """
     source = Path(source) if source is not None else source_root()
     payload = Path(payload) if payload is not None else payload_root()
     check_writable(source, "source")
     check_writable(payload, "payload")
+    if home is not None:
+        check_writable(home, "state")
     body: dict[str, Any] = {
         MARKER_KEY: MARKER_VALUE,
         "//note": "Written by the bridge install command. Edits here are lost on the next one.",
@@ -871,6 +878,8 @@ def document(
         ],
         "hpath": f"${PAYLOAD_ENV_VAR}",
     }
+    if home is not None:
+        body["env"].insert(2, {store_module.HOME_ENV_VAR: str(home)})
     if created:
         body[CREATED_KEY] = [str(folder) for folder in created]
     if copy is not None:
@@ -934,6 +943,10 @@ class InstallResult:
     lines: list[str] = field(default_factory=list)
     # The package folder the copy on `source` was made from, when there is one.
     copied_from: Path | None = None
+    # The state folder the file sends Houdini to.
+    home: Path | None = None
+    # What is wrong with where things went, for a person to fix.
+    warnings: list[str] = field(default_factory=list)
 
 
 def install(
@@ -959,8 +972,14 @@ def install(
     start are always one version. Running this after an upgrade makes a copy
     of the new version and points the file at it; the old copy stays a week
     for a Houdini that is still running from it.
+
+    The state folder goes into the file too, so the bridge Houdini starts
+    and the server reading `home` agree on it. A state folder or copy that a
+    Houdini started from the Start menu could not see, because a packaged app
+    redirects this process's AppData writes, is written anyway and warned of.
     """
     found = lookup or resolve(version, override=packages)
+    home = Path(home) if home is not None else store_module.default_home()
     path = found.path / PACKAGE_FILE_NAME
     # A link is never written through. Following one would write the package
     # wherever it points, which is outside the packages folder, and a link
@@ -979,7 +998,6 @@ def install(
     stamp = ""
     if strays(source):
         copied_from = package_root()
-        home = Path(home) if home is not None else store_module.default_home()
         stamp = fingerprint(copied_from)
         copy = copy_for_package_file(path, home, stamp)
         source = copy
@@ -992,8 +1010,18 @@ def install(
 
     would_make = _missing_folders(path.parent)
     body = document(
-        autostart=autostart, source=source, payload=payload, created=would_make, copy=copy
+        autostart=autostart,
+        source=source,
+        payload=payload,
+        created=would_make,
+        copy=copy,
+        home=home,
     )
+    warnings = []
+    for place in dict.fromkeys((home, source, payload)):
+        warning = store_module.virtualized_location(place)
+        if warning is not None:
+            warnings.append(warning)
     if not dry_run:
         if copy is not None:
             ensure_copy(copy, copied_from, stamp)
@@ -1011,6 +1039,7 @@ def install(
         f"houdini        {version}",
         f"houdini path   {payload}",
         f"pythonpath     {source}",
+        f"state home     {home}",
     ]
     if copied_from is not None:
         lines.append(f"copied from    {copied_from}")
@@ -1027,6 +1056,8 @@ def install(
         lookup=found,
         lines=lines,
         copied_from=copied_from,
+        home=home,
+        warnings=warnings,
     )
 
 
@@ -1188,6 +1219,9 @@ class InstalledPackage:
     # it besides this package: a whole site-packages, from before the copy.
     source: Path | None = None
     source_strays: tuple[str, ...] = ()
+    # The state folder the file sends Houdini to, when it names one. A file
+    # written before this was put in names none.
+    home: Path | None = None
 
 
 def installed(
@@ -1216,6 +1250,7 @@ def installed(
                 copy_current=copy_is_current(copy) if copy is not None else None,
                 source=source,
                 source_strays=_strays_of(source),
+                home=_home_of(loaded) if ours else None,
             )
         )
     return states
@@ -1225,6 +1260,13 @@ def _source_of(loaded: dict[str, Any] | None) -> Path | None:
     for item in (loaded or {}).get("env") or []:
         if isinstance(item, dict) and isinstance(item.get(SOURCE_ENV_VAR), str):
             return Path(item[SOURCE_ENV_VAR])
+    return None
+
+
+def _home_of(loaded: dict[str, Any] | None) -> Path | None:
+    for item in (loaded or {}).get("env") or []:
+        if isinstance(item, dict) and isinstance(item.get(store_module.HOME_ENV_VAR), str):
+            return Path(item[store_module.HOME_ENV_VAR])
     return None
 
 

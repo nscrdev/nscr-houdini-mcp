@@ -1075,6 +1075,30 @@ name that this did not write, or a link where the file should be, is reported
 and left exactly as it is, and `uninstall` takes away only its own, plus any
 folder and copy it made and nothing else.
 
+The file also sets `NSCR_MCP_HOME` to the state folder the install used, so a
+bridge in Houdini registers its session, and writes its logs, in the folder
+the server reads, whatever that Houdini's own environment would have chosen.
+
+On Windows, an app installed as an MSIX package, some desktop MCP clients among
+them, has Windows quietly redirect every write its processes make under
+`%LOCALAPPDATA%` or `%APPDATA%` into its own
+`%LOCALAPPDATA%\Packages\<app>\LocalCache`. The server, `uvx` and a `bridge
+install` run from that app see the files where they meant them, and a Houdini
+started from the Start menu does not: the package copy is missing for it, it
+drops the folder from its path, and no bridge starts. Asking Windows for a
+package identity does not catch it, because the app's children report none,
+so the first time a process needs the state folder it writes one probe file
+under `%LOCALAPPDATA%`, looks for it in each app's private folder, and takes it
+away. A process whose writes are redirected keeps its state in
+`%USERPROFILE%\.nscr-houdini-mcp` instead, which is never redirected, and every
+other process, a terminal or a Houdini, uses that folder too once it is there.
+`NSCR_MCP_HOME` still wins over both. `bridge install` and `bridge status` warn
+when the state folder or the package copy sits where a Houdini from the Start
+menu cannot see it, find a copy hidden in an app's private folder, and say
+when the package names another state folder than the one being read. After
+moving to this version from such a client, run `bridge install` again
+from there and restart Houdini.
+
 Installing opens no port. Auto start is off unless you ask for it with
 `--autostart`, which sets `NSCR_MCP_AUTOSTART` to `1` in the package. The
 start hangs off `python3.13libs/ready.py`, which Houdini runs for every folder
@@ -1174,12 +1198,21 @@ Every log lives in the `logs` folder of the state folder:
 | System  | Folder                                                                       |
 |---------|------------------------------------------------------------------------------|
 | macOS   | `~/Library/Application Support/nscr-houdini-mcp/logs`                        |
-| Windows | `%LOCALAPPDATA%\nscr-houdini-mcp\logs`                                       |
+| Windows | `%LOCALAPPDATA%\nscr-houdini-mcp\logs`, or `%USERPROFILE%\.nscr-houdini-mcp\logs` (see below) |
 | Linux   | `$XDG_STATE_HOME/nscr-houdini-mcp/logs`, or `~/.local/state/nscr-houdini-mcp/logs` |
 
 `NSCR_MCP_HOME` moves the whole state folder, and `state_home` in the config
 file moves it for the server. Keep the server and the bridges pointing at the
-same one.
+same one: `bridge install` writes the folder it used into the package as
+`NSCR_MCP_HOME`, so a Houdini reading the package follows it.
+
+On Windows, a server started by an app installed as an MSIX package, such as
+a desktop MCP client, would have its AppData writes redirected into that
+app's private folder, out of a Houdini's sight. It uses
+`%USERPROFILE%\.nscr-houdini-mcp` instead, and once that folder is there every
+other process does too, so look there first. The `home` line of `bridge
+status` names the folder in use; see [Installing the Houdini
+side](#installing-the-houdini-side) for how this is decided.
 
 What goes where:
 

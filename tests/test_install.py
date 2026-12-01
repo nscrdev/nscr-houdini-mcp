@@ -938,6 +938,128 @@ def test_the_health_sweep_stops_when_its_time_is_spent(
     assert printed.count("health not asked, the time for asking was spent") == 2
 
 
+# Section: one state folder for Houdini and the server
+#
+# A packaged Windows app (a desktop MCP client) redirects AppData writes
+# into a folder only it sees, so the server it starts may keep its state
+# somewhere a Houdini's own default would not find. The package file names the
+# state folder outright, and status says when something sits out of sight.
+
+
+def test_install_names_the_state_folder_in_the_package(home: Path) -> None:
+    result = install_module.install(home=home)
+    assert env_value(written(result.path), store_module.HOME_ENV_VAR) == str(home)
+    assert result.home == home
+    assert f"state home     {home}" in result.lines
+
+
+def test_install_without_a_home_names_the_one_the_server_would_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(store_module.HOME_ENV_VAR, str(tmp_path / "chosen"))
+    result = install_module.install()
+    assert env_value(written(result.path), store_module.HOME_ENV_VAR) == str(tmp_path / "chosen")
+
+
+def test_the_command_writes_the_state_folder_from_config(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(store_module.HOME_ENV_VAR, str(home))
+    assert cli.main(["bridge", "install"]) == 0
+    assert env_value(written(package_file()), store_module.HOME_ENV_VAR) == str(home)
+    assert f"state home     {home}" in capsys.readouterr().out
+
+
+def test_a_document_given_no_home_names_none(tmp_path: Path) -> None:
+    body = install_module.document(source=tmp_path, payload=tmp_path)
+    assert not any(store_module.HOME_ENV_VAR in item for item in body["env"])
+
+
+def test_a_state_folder_houdini_would_expand_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(install_module.InstallError, match="state"):
+        install_module.document(source=tmp_path, payload=tmp_path, home=tmp_path / "$HOME")
+
+
+def test_installed_reads_the_state_folder_back(home: Path) -> None:
+    install_module.install(home=home)
+    (state,) = [item for item in install_module.installed() if item.ours]
+    assert state.home == home
+
+
+def test_install_warns_of_a_state_folder_houdini_cannot_see(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hidden = {str(home): f"{home} is inside the private folder of the packaged app Claude_x"}
+    monkeypatch.setattr(store_module, "virtualized_location", lambda path: hidden.get(str(path)))
+    monkeypatch.setenv(store_module.HOME_ENV_VAR, str(home))
+    result = install_module.install(home=home)
+    assert result.warnings == [hidden[str(home)]]
+    assert result.written is True
+
+    cli.main(["bridge", "install"])
+    assert f"warning: {hidden[str(home)]}" in capsys.readouterr().out
+
+
+def test_status_warns_of_a_state_folder_houdini_cannot_see(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hidden = {str(home): f"{home} is under AppData, and this process runs inside Claude_x"}
+    monkeypatch.setattr(store_module, "virtualized_location", lambda path: hidden.get(str(path)))
+    install_module.install(home=home)
+    cli.main(["bridge", "status", "--home", str(home)])
+    printed = capsys.readouterr().out
+    # Once for the folder status reads, once for the folder the package names.
+    assert printed.count(f"warning: {hidden[str(home)]}") == 2
+
+
+def test_status_finds_a_copy_that_only_a_packaged_app_can_see(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "AppData" / "Local" / "nscr-houdini-mcp" / "houdini-python" / "package-1"
+    hidden = tmp_path / "Packages" / "Claude_x" / "LocalCache" / "Local" / "package-1"
+    monkeypatch.setattr(store_module, "virtualized_location", lambda path: None)
+    monkeypatch.setattr(
+        store_module, "sandboxed_copy", lambda path: hidden if path == missing else None
+    )
+    write_package(
+        install_module.document(
+            source=missing, payload=missing / "houdini", copy=missing, home=home
+        )
+    )
+    cli.main(["bridge", "status", "--home", str(home)])
+    printed = capsys.readouterr().out
+    assert f"{missing} is missing, and a copy is in a packaged app's private folder" in printed
+    assert str(hidden) in printed
+    assert store_module.HOME_ENV_VAR in printed
+
+
+def test_status_says_when_the_package_names_another_state_folder(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_module.install(home=tmp_path / "other")
+    cli.main(["bridge", "status", "--home", str(home)])
+    printed = capsys.readouterr().out
+    assert f"sends Houdini to the state folder {tmp_path / 'other'}" in printed
+    assert "run bridge install again" in printed
+
+
+def test_status_is_quiet_when_the_package_names_the_same_state_folder(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(store_module, "virtualized_location", lambda path: None)
+    install_module.install(home=home)
+    cli.main(["bridge", "status", "--home", str(home)])
+    assert "warning:" not in capsys.readouterr().out
+
+
+def test_status_says_when_an_older_package_names_no_state_folder(
+    home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_package(install_module.document(source=tmp_path, payload=tmp_path))
+    cli.main(["bridge", "status", "--home", str(home)])
+    assert "the package names no state folder" in capsys.readouterr().out
+
+
 # Section: the startup module that ships with the payload
 
 

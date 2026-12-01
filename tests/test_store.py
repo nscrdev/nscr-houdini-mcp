@@ -83,8 +83,13 @@ def test_home_follows_the_environment_override(tmp_path, monkeypatch) -> None:
     assert default_store_path() == tmp_path / "elsewhere" / "coord.sqlite"
 
 
-def test_home_without_an_override_is_a_per_user_folder(monkeypatch) -> None:
+def test_home_without_an_override_is_a_per_user_folder(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv(store_module.HOME_ENV_VAR, raising=False)
+    # Neither inside a packaged app nor after one, which moves the folder on
+    # Windows: that case is in test_packaged_windows.
+    monkeypatch.setattr(store_module, "redirecting_app", lambda: None)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
     home = default_home()
     assert home.name == store_module.APP_DIR_NAME
     assert home.is_absolute()
