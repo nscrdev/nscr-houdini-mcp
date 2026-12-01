@@ -14,10 +14,32 @@ Conventions
 # formatting are left as they are.
 # ruff: noqa: E501, UP031
 
+import contextlib
+import json
 import os
 import re
+import sys
 
 import hou
+
+_LIB = os.path.normcase(os.path.abspath(__file__))
+_CORE = {"n", "cl", "x", "rgb", "_tag", "<module>"}
+
+
+def _node(m):
+    return m[0] if isinstance(m, tuple) else m
+
+
+def _role(m, role):
+    """record what the recipe used a node for (organize.py names and places by it)"""
+    nd = _node(m)
+    if nd is None:
+        return
+    r = [x for x in (nd.userData("cops_roles") or "").split(",") if x]
+    if role not in r:
+        r.append(role)
+        nd.setUserData("cops_roles", ",".join(r))
+
 
 HB = hou.text.expandString("$HB")
 OIIO = os.path.join(HB, "hoiiotool")
@@ -118,6 +140,14 @@ class B:
         old = parent.node(name)
         if old:
             old.destroy()
+        # every node is tagged with the layer function that made it, so the
+        # finished network can be laid out in readable sections (organize.py)
+        s._recipe_code = sys._getframe(1).f_code
+        s._i = 0
+        s._sec_stack = ["_controls"]
+        s._sec_meta = {}
+        s._last_frame = None
+        s._last_key = None
         s.net = parent.createNode("copnet", name)
         s.name = name
         s.tile = tile_m
@@ -141,6 +171,54 @@ class B:
         s.seed = 0
         s.ref = s.net.createNode("constant", "size_ref")
         s.ref.parm("signature").set("f1")
+        s._tag(s.ctlnode)
+        s._tag(s.ref)
+        s._sec_stack = []
+
+    # ------------------------------------------------------------- sections
+    @contextlib.contextmanager
+    def section(s, key, title=None, doc=""):
+        """group the nodes made inside the block into one titled box.
+        Layer functions get a section automatically; use this for layers
+        written inline in a recipe:  with b.section("trowel", "trowel marks"): ..."""
+        if key not in s._sec_meta:
+            s._sec_meta[key] = {"title": title or key.strip("_").replace("_", " "), "doc": doc}
+        s._sec_stack.append(key)
+        try:
+            yield
+        finally:
+            s._sec_stack.pop()
+
+    def _tag(s, nd, ctls=()):
+        s._i += 1
+        nd.setUserData("cops_i", str(s._i))
+        f, kind = sys._getframe(1), None
+        while f is not None and os.path.normcase(os.path.abspath(f.f_code.co_filename)) == _LIB:
+            if f.f_code.co_name not in _CORE:
+                kind = f.f_code.co_name
+            f = f.f_back
+        nd.setUserData("cops_kind", kind or "op")
+        if ctls:
+            nd.setUserData("cops_ctls", ",".join(ctls))
+        if s._sec_stack:
+            key = s._sec_stack[-1]
+        elif f is None or f.f_code is s._recipe_code:
+            key = "_inline"
+        elif f is s._last_frame:
+            key = s._last_key
+        else:
+            fn = f.f_code.co_name
+            nm = f.f_locals.get("name")
+            base = nm if isinstance(nm, str) and nm else fn
+            key, k = base, 2
+            while key in s._sec_meta:
+                key, k = "%s_%d" % (base, k), k + 1
+            func = f.f_globals.get(fn)
+            doc = " ".join((getattr(func, "__doc__", None) or "").split())
+            s._sec_meta[key] = {"title": base.replace("_", " "), "doc": doc[:90]}
+            s._last_frame, s._last_key = f, key
+        nd.setUserData("cops_section", key)
+        return nd
 
     # ---------------------------------------------------------------- core
     def ctl(s, name, default, lo=0.0, hi=1.0, label=None):
@@ -176,6 +254,7 @@ class B:
                 nd.parmTuple(k).set(v)
             else:
                 nd.parm(k).set(v)
+        s._tag(nd, [v[1:] for v in p.values() if isinstance(v, str) and v.startswith("$")])
         return nd
 
     def cl(s, body, out="float", name=None, **ins):
@@ -213,6 +292,7 @@ class B:
             binds.append(f"#bind parm {k} float val=0")
         code = "\n".join(binds) + "\n" + PRE + "\n@KERNEL\n{\n" + _f(body) + "\n}\n"
         nd.parm("kernelcode").set(code)
+        s._tag(nd, [v[1:] for _, v in consts if isinstance(v, str)])
         return nd
 
     def x(s, expr, name=None, **ins):
@@ -356,28 +436,43 @@ class B:
         s.ctl("albedo_saturation", 1.0, 0, 2)
         s.ctl("roughness_gain", 1.0, 0, 2)
         s.ctl("roughness_offset", 0.0, -0.5, 0.5)
-        H = s.x("a*K", name="height_mm", a=h_mm, K="$height_scale")
-        H.setComment("height in millimetres")
-        himg = s.x("a*%g" % (0.002 / t), a=H)
-        nrm = s.n("heighttonormal", ins=[himg], normaltype="offset")
-        ao0 = s.n("heighttoambientocclusion", ins=[himg], viewradius=ao_radius)
-        ao = s.x("sat(a)", a=ao0)
-        # normalise height around its own range (set by set_height_range)
         s.rng = s.ctl("disp_range_mm", 10.0, 0.1, 100, "Displacement Range (mm)")
-        hn = s.x("sat(a/R+0.5)", a=H, R=s.rng)
-        alb = s.cl(
-            "    float3 c=@c_a*@G; float l=dot(c,(float3)(0.2126,0.7152,0.0722));\n"
-            "    c=mix((float3)(l),c,@S); @dst.set(clamp(c,0.0,1.0));",
-            out="float3",
-            c_a=albedo,
-            G="$albedo_gain",
-            S="$albedo_saturation",
-        )
-        rg = s.x("clamp(a*G+O,0.03,1.0)", a=rough, G="$roughness_gain", O="$roughness_offset")
         s.ctl("specular_gain", 1.0, 0, 2)
-        sp = s.x(
-            "clamp(a*G,0.0,1.0)", a=spec if spec is not None else s.x("1.0"), G="$specular_gain"
-        )
+        with s.section("_height"):
+            H = s.x("a*K", name="height_mm", a=h_mm, K="$height_scale")
+            H.setComment("height in millimetres")
+            himg = s.x("a*%g" % (0.002 / t), name="height_to_image", a=H)
+            nrm = s.n("heighttonormal", ins=[himg], normaltype="offset")
+            ao0 = s.n("heighttoambientocclusion", ins=[himg], viewradius=ao_radius)
+            ao = s.x("sat(a)", name="ao_clamp", a=ao0)
+            # normalise height around its own range (set by set_height_range)
+            hn = s.x("sat(a/R+0.5)", name="height_remap", a=H, R=s.rng)
+        with s.section("_basecolor"):
+            alb = s.cl(
+                "    float3 c=@c_a*@G; float l=dot(c,(float3)(0.2126,0.7152,0.0722));\n"
+                "    c=mix((float3)(l),c,@S); @dst.set(clamp(c,0.0,1.0));",
+                out="float3",
+                name="basecolor_grade",
+                c_a=albedo,
+                G="$albedo_gain",
+                S="$albedo_saturation",
+            )
+        with s.section("_roughness"):
+            rg = s.x(
+                "clamp(a*G+O,0.03,1.0)",
+                name="roughness_grade",
+                a=rough,
+                G="$roughness_gain",
+                O="$roughness_offset",
+            )
+        with s.section("_specular"):
+            sp = s.x(
+                "clamp(a*G,0.0,1.0)",
+                name="specular_grade",
+                a=spec if spec is not None else s.x("1.0", name="specular_layers"),
+                G="$specular_gain",
+            )
+        s._sec_stack.append("_outputs")
         s.out = {}
         for k, nd in (
             ("basecolor", alb),
@@ -404,6 +499,7 @@ class B:
     float3 c=@c_a*(nl*1.5+amb)+(float3)(spec*nl*1.5);
     @dst.set(pow(clamp(c,0.0,1.0),(float3)(1.0/2.2)));""",
             out="float3",
+            name="preview_shade",
             c_n=nrm,
             c_a=alb,
             r=rg,
@@ -411,8 +507,20 @@ class B:
             sw=sp,
         )
         s.out["preview"] = s.n("null", "OUT_preview", ins=[pv])
-        s.net.layoutChildren()
+        s._sec_stack.pop()
+        s.organize()
         return s
+
+    def organize(s):
+        """lay the network out in titled sections (see organize.py). Called by
+        finish(); call it again after editing a built network by hand."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import organize as _org
+
+        s.net.setUserData("cops_sections", json.dumps(s._sec_meta))
+        _org.organize(s.net)
 
     def set_height_range(s, force=True):
         s.Hmm.cook(force=force)
@@ -443,11 +551,25 @@ class Material:
         s.sp = []  # (mask, delta)  specular weight
 
     def addh(s, mask, k):
+        _role(mask, "height")
         s.h = s.b.x("h+m*K", h=s.h, m=mask, K=k)
+        _role(s.h, "add")
+        msec = _node(mask).userData("cops_section")
+        if msec:
+            s.h.setUserData("cops_section", msec)
 
     def done(s, ao_radius=0.015):
         b = s.b
-        alb = b.colmix(s.base_col, s.col)
+        for m, _c, _a in s.col:
+            _role(m, "colour")
+        for m, _a in s.tone:
+            _role(m, "tone")
+        for m, _d in s.r:
+            _role(m, "rough")
+        for m, _d in s.sp:
+            _role(m, "spec")
+        with b.section("_basecolor"):
+            alb = b.colmix(s.base_col, s.col, name="colour_layers")
         if s.tone:
             ins = {"c_a": alb}
             body = "    float3 c=@c_a; float t=1.0;\n"
@@ -456,7 +578,8 @@ class Material:
                 ins["T%d" % i] = a
                 body += "    t*=1.0+@t%d*@T%d;\n" % (i, i)
             body += "    @dst.set(c*max(t,0.05));"
-            alb = b.cl(body, out="float3", **ins)
+            with b.section("_basecolor"):
+                alb = b.cl(body, out="float3", name="colour_tone", **ins)
         ins = {}
         body = f"    float r={s.base_rough:f};\n"
         for i, (m, d) in enumerate(s.r):
@@ -464,7 +587,8 @@ class Material:
             ins["D%d" % i] = d
             body += "    r+=@m%d*@D%d;\n" % (i, i)
         body += "    @dst.set(r);"
-        rough = b.cl(body, **ins)
+        with b.section("_roughness"):
+            rough = b.cl(body, name="roughness_layers", **ins)
         ins = {}
         body = f"    float w={s.base_spec:f};\n"
         for i, (m, d) in enumerate(s.sp):
@@ -472,7 +596,8 @@ class Material:
             ins["D%d" % i] = d
             body += "    w+=@m%d*@D%d;\n" % (i, i)
         body += "    @dst.set(w);"
-        spec = b.cl(body, **ins)
+        with b.section("_specular"):
+            spec = b.cl(body, name="specular_layers", **ins)
         b.finish(s.h, alb, rough, ao_radius=ao_radius, spec=spec)
         return b
 
