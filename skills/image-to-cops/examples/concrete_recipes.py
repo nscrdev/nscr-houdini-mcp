@@ -800,14 +800,17 @@ def m07(par, res):
         rvar=0.18,
     )
     mottle(s, srgb(162, 167, 162), srgb(114, 120, 118), 0.36, 0.07, 0.2)
-    tr = b.blur(
-        b.gr("wipetrails", 0.5, density=1.0, wipewidth=1.0, shapedetail=0.4, mixing=0.6), 0.002
-    )
-    tr2 = b.gr("wipetrails", 0.25)
-    tr3 = b.gr("wipetrails", 0.09, density=1.0, wipewidth=0.4)
-    s.addh(b.x("a+b*0.4+c*0.25", a=tr, b=tr2, c=tr3), b.ctl("trowel_marks", 1.1, 0, 2))
-    s.tone.append((b.x("a-0.25", a=tr), 0.26))
-    s.r.append((b.x("a+c*0.5", a=tr, c=tr3), -0.16))
+    # a layer written inline gets its own titled box through b.section
+    with b.section("trowel", "trowel marks", "overlapping steel-trowel sweeps"):
+        tr = b.blur(
+            b.gr("wipetrails", 0.5, density=1.0, wipewidth=1.0, shapedetail=0.4, mixing=0.6),
+            0.002,
+        )
+        tr2 = b.gr("wipetrails", 0.25)
+        tr3 = b.gr("wipetrails", 0.09, density=1.0, wipewidth=0.4)
+        s.addh(b.x("a+b*0.4+c*0.25", a=tr, b=tr2, c=tr3), b.ctl("trowel_marks", 1.1, 0, 2))
+        s.tone.append((b.x("a-0.25", a=tr), 0.26))
+        s.r.append((b.x("a+c*0.5", a=tr, c=tr3), -0.16))
     polish(s, 0.2, 0.25)
     scuffs(s, srgb(192, 195, 190), 0.4, 0.18, 0.1)
     scuffs(s, srgb(60, 64, 64), 0.3, 0.35, -0.04, "wheel_mark")

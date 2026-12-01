@@ -28,6 +28,30 @@ Use `scripts/cops_lib.py`. A material is a function that takes a parent node and
 
 Read `references/realism.md` before the first build and again when a render looks fake. It holds what actually moved these materials from procedural to believable.
 
+## Leave every network readable
+
+A material is finished only when someone who has never seen it can open the Copernicus network and tell which nodes make the pores, which make the cracks, and where to turn the knobs. A hundred `openclN` nodes in a heap fails that, however good the maps are.
+
+`B.finish()` does this for you: it calls `scripts/organize.py`, which reads the tags `cops_lib` puts on every node it creates and lays the network out like this:
+
+- **CONTROLS** box, top left: the `CONTROLS` null and `size_ref`.
+- **Left column, one box per layer that changes height**, in build order: `01 BASE`, `02 TROWEL MARKS`, `03 SCUFF`… Each box title gives the layer's name, the first line of its docstring and the controls it reads.
+- **HEIGHT STACK spine**: the orange `add_<layer>` nodes that sum each layer's mask into the height, each one level with its layer, then `height_mm`, normal, AO and `height_remap`.
+- **Middle column, one box per layer that changes only colour, roughness or specular** (mottle, polish, grime, streaks).
+- **Right**: BASE COLOR, ROUGHNESS and SPECULAR builder boxes, each from its layers node down to its `_grade` node, then an OUTPUTS box with the `OUT_` nulls (and any `ROP_` node beside its `OUT_`) and the lit preview.
+- OpenCL nodes are named for their layer and job: `pit_mask` (one mask used for several things), `crack_height`, `mottle_colour`, `polish_rough`, `add_crazing`, `crazing_warp2`. Stock noise and grunge nodes keep their default names; the box they sit in says what they are for.
+- Colours by meaning: yellow `CONTROLS`, blue `size_ref`, orange height adds, light grey masks, green `OUT_` nulls. There is also a `readme` sticky that explains the order.
+
+What this asks of a recipe:
+
+- **One layer function per physical cause.** The function's name becomes the box title, its docstring's first line the subtitle, and a `name=` argument (as in `scuffs(..., name="wheel_mark")`) keeps two calls of one function in separate boxes. Write the docstring as the cause ("map cracking: a fine net of hairlines"), not the technique.
+- **A layer written inline in the recipe goes inside `with b.section("trowel", "trowel marks", "overlapping steel-trowel sweeps"):`.** Without it, the organiser groups those nodes by their wiring and names the group after the first control it reads, or `DETAIL n` if it reads none, which is readable but worse.
+- **Feed masks through `Material`** (`addh`, `col`, `tone`, `r`, `sp`), not by wiring around it. Those calls are how the organiser knows a node is a mask and what it drives.
+
+After you edit a built network by hand, call `b.organize()`, or `organize.organize(net)` on a network a recipe built, to lay it out again. It moves, renames and boxes nodes only: wiring and values are untouched, so the maps do not change. A network built before this layout existed has no tags; rebuild it from its recipe instead of laying it out by hand.
+
+Before calling a material done, check the layout: no box overlaps another, no node sits outside a box, and no node is still called `openclN`.
+
 ## Bake and render, one material per process
 
 Run from a shell, with `hython` from the Houdini install:
