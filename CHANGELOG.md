@@ -7,6 +7,15 @@
 - The README says why a plugin's first start can time out (the first `uvx`
   build and download can pass the client's 30 second limit), that the next
   start works, and two ways to avoid it.
+- `bridge install` writes the state folder into the package as
+  `NSCR_MCP_HOME`, so a bridge in Houdini registers where the server reads.
+- On Windows, a server or `bridge install` started by an MSIX packaged app
+  such as a desktop MCP client no longer puts its state, and the package
+  copy Houdini imports, under AppData, where Windows redirects them into the
+  app's private folder and a Houdini from the Start menu cannot see them. A
+  probe file finds the redirection, and the state folder becomes
+  `%USERPROFILE%\.nscr-houdini-mcp`, which every other process then uses too.
+  `bridge install` and `bridge status` warn when something sits out of sight.
 
 ### Skills
 

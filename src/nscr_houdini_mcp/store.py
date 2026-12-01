@@ -40,7 +40,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 APP_DIR_NAME = "nscr-houdini-mcp"
@@ -193,11 +193,19 @@ def default_home() -> Path:
     Every component asks here for its folder, so the store, the session
     registry, the config file and the logs stay together and move together
     when the environment override is set.
+
+    On Windows the usual folder is under `%LOCALAPPDATA%`, with one
+    exception, explained at `redirecting_app`: a process whose AppData writes
+    a packaged (MSIX) app redirects, or any process once a folder of that kind
+    is there, uses `%USERPROFILE%\\.nscr-houdini-mcp` instead.
     """
     override = os.environ.get(HOME_ENV_VAR)
     if override:
         return Path(override).expanduser()
     if sys.platform == "win32":
+        profile = Path.home() / PROFILE_DIR_NAME
+        if redirecting_app() is not None or profile.is_dir():
+            return profile
         base = os.environ.get("LOCALAPPDATA")
         root = Path(base) if base else Path.home() / "AppData" / "Local"
     elif sys.platform == "darwin":
@@ -229,6 +237,171 @@ def shared_location_warning(path: Path | str) -> str | None:
             return f"{text} looks like a synced folder. Keep the store on a local disk."
     if sys.platform != "win32" and len(parts) > 2 and lowered[1] in {"volumes", "net", "mnt"}:
         return f"{text} looks like a mounted volume. Keep the store on a local disk."
+    return None
+
+
+# Section: packaged Windows apps
+#
+# A desktop app installed as an MSIX package (some desktop MCP clients are)
+# runs in a container, and so does every process it starts: the MCP server,
+# `uvx`, a `bridge install` run from its terminal. Windows redirects their
+# writes under `%LOCALAPPDATA%` and `%APPDATA%` into the app's own
+# `%LOCALAPPDATA%\Packages\<family>\LocalCache`, silently, and shows them the
+# merged view, so to them the files look where they were written. A Houdini
+# started from the Start menu runs outside that container and sees the real
+# folder alone: a package copy made there is missing for it, and a session file
+# it writes there is one the server never reads.
+#
+# Asking Windows for the process's package identity does not settle it: the
+# children of such a client report none and are redirected all the
+# same. So the question is asked of the disk instead. A probe file is written
+# under `%LOCALAPPDATA%`, looked for in every app's private folder, and taken
+# away again, once per process.
+#
+# A redirected process keeps its state in the profile folder, which is never
+# redirected, and every other process follows it there once that folder is
+# there, so the two agree without being told.
+
+PROFILE_DIR_NAME = ".nscr-houdini-mcp"
+PROBE_PREFIX = ".nscr-houdini-mcp-probe-"
+
+_redirect_known = False
+_redirect: str | None = None
+
+
+def redirecting_app() -> str | None:
+    """The packaged app whose private folder this process's AppData writes go to.
+
+    Its folder name under `%LOCALAPPDATA%\\Packages`, which is the package
+    family name, or nothing when writes land where they are aimed. Found out
+    once per process: a process does not move in or out of a container while
+    it runs.
+    """
+    global _redirect_known, _redirect
+    if sys.platform != "win32":
+        return None
+    if not _redirect_known:
+        _redirect = _probe_redirect()
+        _redirect_known = True
+    return _redirect
+
+
+def _probe_redirect() -> str | None:
+    """Write a file under `%LOCALAPPDATA%` and see whose private folder it is in."""
+    local = _app_data_roots()[0]
+    sandbox = local / "Packages"
+    if not sandbox.is_dir():
+        return None
+    name = f"{PROBE_PREFIX}{os.getpid()}-{os.urandom(6).hex()}"
+    probe = local / name
+    try:
+        with open(probe, "x", encoding="utf-8"):
+            pass
+    except OSError:
+        return None
+    try:
+        with os.scandir(sandbox) as apps:
+            for app in apps:
+                try:
+                    if os.path.exists(os.path.join(app.path, "LocalCache", "Local", name)):
+                        return app.name
+                except OSError:
+                    continue
+        return None
+    except OSError:
+        return None
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
+def _app_data_roots() -> list[Path]:
+    """The folders Windows redirects for a packaged process: Local and Roaming."""
+    roots = []
+    for name, fallback in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
+        value = os.environ.get(name)
+        roots.append(Path(value) if value else Path.home() / "AppData" / fallback)
+    return roots
+
+
+def _sandbox_root() -> Path:
+    return _app_data_roots()[0] / "Packages"
+
+
+def _relative_to(path: Path, root: Path) -> tuple[str, ...] | None:
+    """The names below `root` on the way to `path`, as written in `path`.
+
+    Compared the way Windows compares names, whatever the case or the slashes.
+    Nothing when `path` is not under `root`.
+    """
+    inner = PureWindowsPath(str(path)).parts
+    outer = PureWindowsPath(str(root)).parts
+    if len(inner) < len(outer):
+        return None
+    if [part.lower() for part in inner[: len(outer)]] != [part.lower() for part in outer]:
+        return None
+    return inner[len(outer) :]
+
+
+def virtualized_location(path: Path | str, *, family: str | None = None) -> str | None:
+    """Why a Houdini started from the Start menu would not see this path, or nothing.
+
+    Two cases. The path is inside a packaged app's own private folder, which
+    only that app sees. Or this process runs inside a packaged app and the
+    path is under AppData, so whatever is written there lands in that private
+    folder instead. `family` stands in for the app this process runs inside,
+    and is found out with `redirecting_app` when left out.
+    """
+    if sys.platform != "win32":
+        return None
+    path = Path(path)
+    inside = _relative_to(path, _sandbox_root())
+    if inside is not None and len(inside) > 1 and inside[1].lower() == "localcache":
+        return (
+            f"{path} is inside the private folder of the packaged app {inside[0]},"
+            " which a Houdini started from the Start menu cannot see"
+        )
+    family = family if family is not None else redirecting_app()
+    if not family:
+        return None
+    for root in _app_data_roots():
+        if _relative_to(path, root) is not None:
+            return (
+                f"{path} is under AppData, and this process runs inside the packaged app"
+                f" {family}, so Windows writes it into that app's private folder, which a"
+                f" Houdini started from the Start menu cannot see. Set {HOME_ENV_VAR} to a"
+                f" folder outside AppData, such as {Path.home() / PROFILE_DIR_NAME}"
+            )
+    return None
+
+
+def sandboxed_copy(path: Path | str) -> Path | None:
+    """Where a packaged app's private folder holds this AppData path, if one does.
+
+    A file written under AppData by a packaged process exists only there, so
+    a path that is missing for everyone else may be found in one of these.
+    """
+    if sys.platform != "win32":
+        return None
+    path = Path(path)
+    sandbox = _sandbox_root()
+    if _relative_to(path, sandbox) is not None:
+        return None
+    for root, kind in zip(_app_data_roots(), ("Local", "Roaming"), strict=True):
+        inside = _relative_to(path, root)
+        if not inside:
+            continue
+        tail = Path(*inside)
+        try:
+            apps = sorted(sandbox.iterdir())
+        except OSError:
+            return None
+        for app in apps:
+            candidate = app / "LocalCache" / kind / tail
+            if candidate.exists():
+                return candidate
     return None
 
 
