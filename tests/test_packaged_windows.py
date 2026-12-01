@@ -1,6 +1,6 @@
 """The state folder when a packaged (MSIX) Windows app starts the server.
 
-Such an app, the Claude desktop app among them, has Windows redirect every
+Such an app, some desktop MCP clients among them, has Windows redirect every
 write its processes make under AppData into a private folder of its own, which
 a Houdini started from the Start menu never sees. These tests play Windows on
 any system: the store module is handed a `sys` that says win32 and an AppData
